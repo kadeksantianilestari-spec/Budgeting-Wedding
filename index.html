@@ -26,9 +26,11 @@
   button.ghost{background:transparent;color:var(--accent);border:1px solid var(--accent)}
   button.danger{background:transparent;color:var(--warn);border:1px solid var(--warn)}
   button.x{background:transparent;color:var(--warn);padding:4px 8px;font-size:16px}
+  button:disabled{opacity:.5;cursor:default}
   .hint{font-size:13px;color:var(--muted)}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}
   .row > *{flex:0 1 auto}
+  .row input{width:270px;max-width:100%}
 
   /* Dashboard */
   .top{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
@@ -69,7 +71,33 @@
 <body>
 <div class="wrap">
   <h1>💍 Budgeting Wedding</h1>
-  <div class="sub">Semua perubahan tersimpan otomatis di perangkat ini. Angka total dihitung otomatis.</div>
+  <div class="sub">Tersimpan otomatis di perangkat ini. Masuk dengan Google di bagian bawah judul ini agar datanya tersinkron dan bisa dibuka berdua.</div>
+
+  <!-- SINKRON & BERBAGI -->
+  <div class="card" id="syncCard">
+    <h2>Sinkron &amp; Berbagi</h2>
+    <div class="hint" id="syncStatus">Menyiapkan sinkron online...</div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnLogin" style="display:none">Masuk dengan Google</button>
+      <button class="ghost" id="btnLogout" style="display:none">Keluar</button>
+    </div>
+    <div id="syncSetup" style="display:none;margin-top:10px">
+      <label for="partnerEmail">Email Google pasangan</label>
+      <div class="row">
+        <input id="partnerEmail" type="email" placeholder="pasangan@gmail.com" autocomplete="off">
+        <button id="btnShare">Mulai berbagi</button>
+      </div>
+      <div class="hint" style="margin-top:6px">Data di perangkat ini akan diunggah ke ruang bersama yang hanya bisa dibuka oleh dua akun Google: akunmu dan akun pasangan.</div>
+    </div>
+    <div id="syncMembers" style="display:none;margin-top:10px">
+      <div class="hint">Bisa dibuka oleh:</div>
+      <div class="chips" id="memberChips"></div>
+      <div class="row">
+        <input id="inviteEmail" type="email" placeholder="Tambah email lain (opsional)" autocomplete="off">
+        <button class="ghost" id="btnInvite">Tambah</button>
+      </div>
+    </div>
+  </div>
 
   <!-- DASHBOARD -->
   <div class="card">
@@ -162,7 +190,7 @@
   <div class="card">
     <details>
       <summary>Cadangan &amp; pengaturan</summary>
-      <p class="hint">Unduh cadangan sebelum ganti HP atau membersihkan data browser.</p>
+      <p class="hint">Unduh cadangan sebelum ganti HP atau membersihkan data browser. Pulihkan cadangan dan reset hanya bisa dipakai saat belum tersambung ke sinkron, supaya data pasangan tidak tertimpa.</p>
       <div class="row">
         <button class="ghost" id="btnExport">Unduh cadangan</button>
         <button class="ghost" id="btnImport">Pulihkan cadangan</button>
@@ -177,6 +205,7 @@
 <script>
 (function(){
   var KEY = 'budgeting-wedding-v2';
+  var LINKKEY = 'budgeting-wedding-link';
 
   var CATS = [
     'Administrasi & Legal','Venue & Katering','Dekorasi & Pencahayaan','Busana & Rias (MUA)','Dokumentasi',
@@ -200,49 +229,123 @@
   var SIZES = ['','Anak','XS','S','M','L','XL','XXL','3XL','4XL'];
 
   var state;
+  var sesudahSimpan = null;
 
+  /* ---------- Util ---------- */
   function $(id){ return document.getElementById(id); }
-  function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
+  function now(){ return Date.now(); }
+  function uid(){ return now().toString(36) + Math.random().toString(36).slice(2,7); }
   function num(s){ var n = parseInt(String(s).replace(/[^\d]/g,''),10); return isNaN(n) ? 0 : n; }
   function fmt(n){ return (n||0).toLocaleString('id-ID'); }
   function rp(n){ return (n < 0 ? '-Rp' : 'Rp') + fmt(Math.abs(n)); }
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function str(v,n){ return typeof v === 'string' ? v.slice(0,n) : ''; }
+  function uang(v){ var n = Math.floor(Number(v)); return (isFinite(n) && n > 0) ? Math.min(n, 1e13) : 0; }
+  function lsGet(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+  function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+  function lsDel(k){ try{ localStorage.removeItem(k); }catch(e){} }
   function toast(msg){
     var t = $('toast'); t.textContent = msg; t.classList.add('show');
-    clearTimeout(toast._t); toast._t = setTimeout(function(){ t.classList.remove('show'); }, 2000);
+    clearTimeout(toast._t); toast._t = setTimeout(function(){ t.classList.remove('show'); }, 2200);
   }
   function todayStr(){
     var d = new Date(), m = d.getMonth()+1, day = d.getDate();
     return d.getFullYear() + '-' + (m<10?'0':'') + m + '-' + (day<10?'0':'') + day;
   }
+  function idxCat(c){ var i = CATS.indexOf(c); return i < 0 ? 99 : i; }
 
-  function newItem(cat, name){
-    return { id:uid(), cat:cat, item:name||'', vendor:'', est:0, act:0, p1:0, p2:0, due:'', status:'Belum DP', payer:'', note:'' };
+  /* ---------- Model data ---------- */
+  function bersihItem(r, defDib){
+    if(!r || typeof r !== 'object') return null;
+    var id = String(r.id || '');
+    if(!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return null;
+    return {
+      id:id,
+      cat: CATS.indexOf(r.cat) >= 0 ? r.cat : CATS[CATS.length-1],
+      item: str(r.item,200), vendor: str(r.vendor,200),
+      est: uang(r.est), act: uang(r.act), p1: uang(r.p1), p2: uang(r.p2),
+      due: /^\d{4}-\d{2}-\d{2}$/.test(r.due) ? r.due : '',
+      status: STATUS.indexOf(r.status) >= 0 ? r.status : 'Belum DP',
+      payer: PAYER.indexOf(r.payer) >= 0 ? r.payer : '',
+      note: str(r.note,500),
+      ord: Number(r.ord) || 0,
+      diubah: Number(r.diubah) || defDib || 0,
+      dihapus: r.dihapus === true
+    };
+  }
+  function bersihFam(r, defDib){
+    if(!r || typeof r !== 'object') return null;
+    var id = String(r.id || '');
+    if(!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return null;
+    return {
+      id:id, name: str(r.name,200),
+      side: SIDES.indexOf(r.side) >= 0 ? r.side : '',
+      rel: str(r.rel,100),
+      size: SIZES.indexOf(r.size) >= 0 ? r.size : '',
+      type: str(r.type,100), given: r.given === true, note: str(r.note,500),
+      ord: Number(r.ord) || 0,
+      diubah: Number(r.diubah) || defDib || 0,
+      dihapus: r.dihapus === true
+    };
+  }
+  function newItem(cat, name, id, ord, dib){
+    return { id:id||uid(), cat:cat, item:name||'', vendor:'', est:0, act:0, p1:0, p2:0, due:'', status:'Belum DP', payer:'', note:'', ord:ord||now(), diubah:dib||now(), dihapus:false };
   }
   function freshState(){
     var items = [];
-    CATS.forEach(function(c){ (TEMPLATE[c]||[]).forEach(function(n){ items.push(newItem(c,n)); }); });
-    return { date:'', target:0, saved:0, items:items, family:[] };
+    CATS.forEach(function(c,ci){ (TEMPLATE[c]||[]).forEach(function(n,ii){ items.push(newItem(c, n, 't'+ci+'_'+ii, ii+1, 1)); }); });
+    return { date:'', target:0, saved:0, metaDiubah:0, items:items, family:[] };
+  }
+  function normalisasi(d){
+    var s = { date: (typeof d.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.date)) ? d.date : '', target:uang(d.target), saved:uang(d.saved), metaDiubah:Number(d.metaDiubah)||0, items:[], family:[] };
+    if(!s.metaDiubah && (s.date || s.target || s.saved)) s.metaDiubah = now();
+    (Array.isArray(d.items) ? d.items : []).forEach(function(r,i){
+      var b = bersihItem(r, now()); if(!b) return;
+      if(!b.ord) b.ord = i + 1;
+      s.items.push(b);
+    });
+    (Array.isArray(d.family) ? d.family : []).forEach(function(r,i){
+      var b = bersihFam(r, now()); if(!b) return;
+      if(!b.ord) b.ord = i + 1;
+      s.family.push(b);
+    });
+    return s;
   }
   function load(){
     try{
-      var raw = localStorage.getItem(KEY);
+      var raw = lsGet(KEY);
       if(raw){
         var d = JSON.parse(raw);
-        if(d && Array.isArray(d.items)){
-          state = { date:d.date||'', target:+d.target||0, saved:+d.saved||0, items:d.items, family:Array.isArray(d.family)?d.family:[] };
-          return;
-        }
+        if(d && Array.isArray(d.items)){ state = normalisasi(d); return; }
       }
     }catch(e){}
     state = freshState();
   }
-  function save(){
+  function simpanLokal(){
     try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){ toast('Gagal menyimpan di browser ini'); }
+  }
+  function save(){
+    simpanLokal();
+    if(sesudahSimpan) sesudahSimpan();
   }
   function findItem(id){ for(var i=0;i<state.items.length;i++){ if(state.items[i].id===id) return state.items[i]; } return null; }
   function findFam(id){ for(var i=0;i<state.family.length;i++){ if(state.family[i].id===id) return state.family[i]; } return null; }
+  function visItems(){
+    return state.items.filter(function(x){ return !x.dihapus; }).sort(function(a,b){
+      var d = idxCat(a.cat) - idxCat(b.cat); if(d) return d;
+      if(a.ord !== b.ord) return a.ord - b.ord;
+      return a.id < b.id ? -1 : 1;
+    });
+  }
+  function visFam(){
+    return state.family.filter(function(x){ return !x.dihapus; }).sort(function(a,b){
+      if(a.ord !== b.ord) return a.ord - b.ord;
+      return a.id < b.id ? -1 : 1;
+    });
+  }
+  function paidOf(it){ return (it.p1||0) + (it.p2||0); }
 
+  /* ---------- Tampilan ---------- */
   function opts(list, cur){
     return list.map(function(o){ return '<option value="'+esc(o)+'"'+(o===cur?' selected':'')+'>'+esc(o||'—')+'</option>'; }).join('');
   }
@@ -250,10 +353,9 @@
     return '<input data-id="'+id+'" data-f="'+f+'" data-m="1" inputmode="numeric" value="'+(v?fmt(v):'')+'" placeholder="0">';
   }
 
-  /* ---------- TABEL UTAMA ---------- */
   function renderMain(){
     var html = '';
-    state.items.forEach(function(it){
+    visItems().forEach(function(it){
       html += '<tr data-row="'+it.id+'">' +
         '<td><select data-id="'+it.id+'" data-f="cat">'+opts(CATS,it.cat)+'</select></td>' +
         '<td><input data-id="'+it.id+'" data-f="item" value="'+esc(it.item)+'" placeholder="Item kebutuhan"></td>' +
@@ -273,11 +375,9 @@
         '</tr>';
     });
     $('mainBody').innerHTML = html || '<tr><td colspan="15" class="hint" style="padding:16px;text-align:center">Belum ada baris. Tambahkan di bawah.</td></tr>';
-    state.items.forEach(updateRow);
+    visItems().forEach(updateRow);
     refreshTotals();
   }
-
-  function paidOf(it){ return (it.p1||0) + (it.p2||0); }
 
   function updateRow(it){
     var tr = document.querySelector('tr[data-row="'+it.id+'"]'); if(!tr) return;
@@ -300,7 +400,7 @@
 
   function totals(){
     var t = { est:0, act:0, p1:0, p2:0, paid:0 };
-    state.items.forEach(function(it){
+    visItems().forEach(function(it){
       t.est += it.est||0; t.act += it.act||0; t.p1 += it.p1||0; t.p2 += it.p2||0;
     });
     t.paid = t.p1 + t.p2;
@@ -327,10 +427,10 @@
   }
 
   function renderRecap(){
-    var html = '';
+    var html = '', its = visItems();
     CATS.forEach(function(c){
       var e=0,a=0,p=0,any=false;
-      state.items.forEach(function(it){ if(it.cat===c){ any=true; e+=it.est||0; a+=it.act||0; p+=paidOf(it); } });
+      its.forEach(function(it){ if(it.cat===c){ any=true; e+=it.est||0; a+=it.act||0; p+=paidOf(it); } });
       if(!any) return;
       html += '<tr><td>'+esc(c)+'</td><td class="n">'+fmt(e)+'</td><td class="n">'+fmt(a)+'</td><td class="n">'+fmt(p)+'</td><td class="n">'+fmt(a-p)+'</td></tr>';
     });
@@ -342,17 +442,16 @@
     if(!state.date){ d.textContent = '–'; l.textContent = 'atur tanggal'; return; }
     var p = state.date.split('-');
     var target = new Date(+p[0], +p[1]-1, +p[2]);
-    var now = new Date(); now = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    var diff = Math.round((target - now) / 86400000);
+    var n = new Date(); n = new Date(n.getFullYear(), n.getMonth(), n.getDate());
+    var diff = Math.round((target - n) / 86400000);
     if(diff > 0){ d.textContent = diff; l.textContent = 'hari lagi'; }
     else if(diff === 0){ d.textContent = '🎉'; l.textContent = 'hari ini!'; }
     else { d.textContent = Math.abs(diff); l.textContent = 'hari yang lalu'; }
   }
 
-  /* ---------- KELUARGA ---------- */
   function renderFam(){
     var html = '';
-    state.family.forEach(function(f, i){
+    visFam().forEach(function(f, i){
       html += '<tr data-frow="'+f.id+'">' +
         '<td class="calc" style="text-align:center">'+(i+1)+'</td>' +
         '<td><input data-fid="'+f.id+'" data-f="name" value="'+esc(f.name)+'" placeholder="Nama lengkap"></td>' +
@@ -369,16 +468,48 @@
     renderFamChips();
   }
   function renderFamChips(){
-    var total = state.family.length;
-    var given = state.family.filter(function(f){ return f.given; }).length;
+    var list = visFam();
+    var total = list.length;
+    var given = list.filter(function(f){ return f.given; }).length;
     var counts = {};
-    state.family.forEach(function(f){ if(f.size) counts[f.size] = (counts[f.size]||0) + 1; });
+    list.forEach(function(f){ if(f.size) counts[f.size] = (counts[f.size]||0) + 1; });
     var html = '<span class="chip">Total: '+total+' orang</span><span class="chip">Sudah diterima: '+given+'</span><span class="chip">Belum: '+(total-given)+'</span>';
     SIZES.forEach(function(s){ if(s && counts[s]) html += '<span class="chip">'+esc(s)+': '+counts[s]+'</span>'; });
     $('famChips').innerHTML = html;
   }
 
-  /* ---------- EVENTS ---------- */
+  function isiInput(paksa){
+    var a = document.activeElement;
+    if(paksa || a !== $('wDate')) $('wDate').value = state.date || '';
+    if(paksa || a !== $('target')) $('target').value = state.target ? fmt(state.target) : '';
+    if(paksa || a !== $('saved')) $('saved').value = state.saved ? fmt(state.saved) : '';
+  }
+
+  function simpanFokus(){
+    var a = document.activeElement;
+    if(!a || !a.getAttribute) return null;
+    var attr = a.getAttribute('data-id') ? 'data-id' : (a.getAttribute('data-fid') ? 'data-fid' : null);
+    var f = a.getAttribute('data-f');
+    if(!attr || !f) return null;
+    var s = null, e = null;
+    try{ s = a.selectionStart; e = a.selectionEnd; }catch(err){}
+    return { attr:attr, id:a.getAttribute(attr), f:f, s:s, e:e };
+  }
+  function pulihFokus(p){
+    if(!p) return;
+    var el = document.querySelector('['+p.attr+'="'+p.id+'"][data-f="'+p.f+'"]');
+    if(!el) return;
+    el.focus();
+    try{ if(p.s != null && p.e != null) el.setSelectionRange(p.s, p.e); }catch(err){}
+  }
+  function segarkan(){
+    var f = simpanFokus();
+    isiInput(false);
+    renderCountdown(); renderMain(); renderFam();
+    pulihFokus(f);
+  }
+
+  /* ---------- Edit tabel ---------- */
   function handleMain(e){
     var t = e.target;
     var id = t.getAttribute('data-id'), f = t.getAttribute('data-f');
@@ -392,7 +523,10 @@
       it.status = st;
       var sel = document.querySelector('tr[data-row="'+id+'"] [data-f="status"]'); if(sel) sel.value = st;
     }
-    updateRow(it); refreshTotals(); save();
+    it.diubah = now();
+    save();
+    if(f === 'cat' && e.type === 'change'){ var fk = simpanFokus(); renderMain(); pulihFokus(fk); return; }
+    updateRow(it); refreshTotals();
   }
   $('mainBody').addEventListener('input', handleMain);
   $('mainBody').addEventListener('change', handleMain);
@@ -408,17 +542,13 @@
     var id = e.target.getAttribute('data-del'); if(!id) return;
     var it = findItem(id);
     if(confirm('Hapus baris "' + (it && it.item ? it.item : 'tanpa nama') + '"?')){
-      state.items = state.items.filter(function(i){ return i.id !== id; });
+      if(it){ it.dihapus = true; it.diubah = now(); }
       save(); renderMain();
     }
   });
-
   $('btnAdd').addEventListener('click', function(){
-    var cat = $('addCat').value;
-    var ni = newItem(cat, '');
-    var last = -1;
-    state.items.forEach(function(it, i){ if(it.cat === cat) last = i; });
-    if(last === -1) state.items.push(ni); else state.items.splice(last+1, 0, ni);
+    var ni = newItem($('addCat').value, '', null, now(), now());
+    state.items.push(ni);
     save(); renderMain();
     var inp = document.querySelector('tr[data-row="'+ni.id+'"] [data-f="item"]');
     if(inp){ inp.scrollIntoView({block:'center'}); inp.focus(); }
@@ -430,6 +560,7 @@
     if(!id || !f) return;
     var m = findFam(id); if(!m) return;
     m[f] = (t.type === 'checkbox') ? t.checked : t.value;
+    m.diubah = now();
     renderFamChips(); save();
   }
   $('famBody').addEventListener('input', handleFam);
@@ -438,34 +569,39 @@
     var id = e.target.getAttribute('data-fdel'); if(!id) return;
     var m = findFam(id);
     if(confirm('Hapus "' + (m && m.name ? m.name : 'anggota ini') + '" dari daftar?')){
-      state.family = state.family.filter(function(x){ return x.id !== id; });
+      if(m){ m.dihapus = true; m.diubah = now(); }
       save(); renderFam();
     }
   });
   $('btnAddFam').addEventListener('click', function(){
-    var m = { id:uid(), name:'', side:'', rel:'', size:'', type:'', given:false, note:'' };
+    var m = { id:uid(), name:'', side:'', rel:'', size:'', type:'', given:false, note:'', ord:now(), diubah:now(), dihapus:false };
     state.family.push(m); save(); renderFam();
     var inp = document.querySelector('tr[data-frow="'+m.id+'"] [data-f="name"]');
     if(inp){ inp.scrollIntoView({block:'center'}); inp.focus(); }
   });
 
-  $('wDate').addEventListener('change', function(){ state.date = this.value; save(); renderCountdown(); });
+  $('wDate').addEventListener('change', function(){ state.date = this.value; state.metaDiubah = now(); save(); renderCountdown(); });
   ['target','saved'].forEach(function(k){
     var el = $(k);
-    el.addEventListener('input', function(){ state[k] = num(el.value); save(); refreshTotals(); });
+    el.addEventListener('input', function(){ state[k] = num(el.value); state.metaDiubah = now(); save(); refreshTotals(); });
     el.addEventListener('blur', function(){ el.value = state[k] ? fmt(state[k]) : ''; });
   });
 
-  /* ---------- CADANGAN ---------- */
+  /* ---------- Cadangan ---------- */
+  function sedangTersambung(){ return !!sinkron.wid; }
   $('btnExport').addEventListener('click', function(){
-    var blob = new Blob([JSON.stringify(state, null, 2)], {type:'application/json'});
+    var out = { date:state.date, target:state.target, saved:state.saved, items:visItems(), family:visFam() };
+    var blob = new Blob([JSON.stringify(out, null, 2)], {type:'application/json'});
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'cadangan-budgeting-wedding.json';
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
   });
-  $('btnImport').addEventListener('click', function(){ $('fileImport').click(); });
+  $('btnImport').addEventListener('click', function(){
+    if(sedangTersambung()){ alert('Saat tersambung ke sinkron, pulihkan cadangan dimatikan agar data pasangan tidak tertimpa. Keluar dari akun Google dulu jika ingin memulihkan.'); return; }
+    $('fileImport').click();
+  });
   $('fileImport').addEventListener('change', function(){
     var file = this.files[0]; if(!file) return;
     var r = new FileReader();
@@ -474,28 +610,353 @@
         var d = JSON.parse(r.result);
         if(!d || !Array.isArray(d.items)) throw new Error('format');
         if(!confirm('Data saat ini akan diganti dengan isi cadangan. Lanjut?')) return;
-        state = { date:d.date||'', target:+d.target||0, saved:+d.saved||0, items:d.items, family:Array.isArray(d.family)?d.family:[] };
-        save(); init(); toast('Cadangan dipulihkan');
+        state = normalisasi(d);
+        simpanLokal(); init(); toast('Cadangan dipulihkan');
       }catch(err){ alert('File cadangan tidak valid.'); }
     };
     r.readAsText(file); this.value = '';
   });
   $('btnReset').addEventListener('click', function(){
+    if(sedangTersambung()){ alert('Saat tersambung ke sinkron, reset dimatikan agar data pasangan tidak ikut terhapus.'); return; }
     if(confirm('Semua data akan dihapus dan dikembalikan ke template awal. Lanjut?')){
-      state = freshState(); save(); init(); toast('Data direset');
+      state = freshState(); simpanLokal(); init(); toast('Data direset');
     }
   });
 
+  /* ---------- Sinkron & berbagi (Firebase) ---------- */
+  var sinkron = { adapter:null, user:null, wid:null, anggota:[], stop:[], siap:{baris:false,keluarga:false,meta:false}, terkirim:{}, metaTerkirim:-1, timer:null, pertama:false, perluSetup:false, tok:0, galat:false };
+
+  function setStatus(t){ $('syncStatus').textContent = t; }
+  function emailSaya(){ return sinkron.user && sinkron.user.email ? String(sinkron.user.email).toLowerCase() : ''; }
+  function statusTersambung(){
+    return 'Tersambung sebagai ' + (emailSaya() || 'akun Google') + '. Perubahan dikirim otomatis ke perangkat lain dan ke pasanganmu.';
+  }
+  function tampilSync(){
+    var masuk = !!sinkron.user, ada = !!sinkron.wid;
+    $('btnLogin').style.display = (sinkron.adapter && !masuk) ? '' : 'none';
+    $('btnLogout').style.display = masuk ? '' : 'none';
+    $('syncSetup').style.display = (masuk && !ada && sinkron.perluSetup) ? '' : 'none';
+    $('syncMembers').style.display = ada ? '' : 'none';
+    $('memberChips').innerHTML = sinkron.anggota.map(function(a){ return '<span class="chip">'+esc(a)+'</span>'; }).join('');
+  }
+  function pesanGalat(e){
+    var k = e && e.code ? e.code : '';
+    if(k === 'permission-denied') return 'Aturan keamanan Firestore untuk berbagi belum dipasang atau belum benar.';
+    return k;
+  }
+  function stopSemua(){
+    sinkron.stop.forEach(function(f){ try{ if(typeof f === 'function') f(); }catch(e){} });
+    sinkron.stop = [];
+  }
+  function emailValid(s){ return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s); }
+
+  function itemKosong(x){
+    return x.dihapus || (!x.vendor && !x.note && !x.due && !x.est && !x.act && !x.p1 && !x.p2 && !x.payer && x.status === 'Belum DP');
+  }
+  function famKosong(x){
+    return x.dihapus || (!x.name && !x.rel && !x.type && !x.note && !x.side && !x.size && !x.given);
+  }
+
+  function gabung(key, jauh, bersih){
+    var arr = state[key], peta = {}, berubah = false;
+    arr.forEach(function(x){ peta[x.id] = x; });
+    jauh.forEach(function(r){
+      var b = bersih(r, 0); if(!b) return;
+      var l = peta[b.id];
+      if(!l){ arr.push(b); peta[b.id] = b; berubah = true; }
+      else if(b.diubah > (l.diubah || 0)){ arr[arr.indexOf(l)] = b; peta[b.id] = b; berubah = true; }
+    });
+    return berubah;
+  }
+
+  function dorongMeta(){
+    if(!sinkron.adapter || !sinkron.wid || !sinkron.siap.meta) return;
+    if(!state.metaDiubah || state.metaDiubah === sinkron.metaTerkirim) return;
+    var md = state.metaDiubah;
+    sinkron.metaTerkirim = md;
+    Promise.resolve().then(function(){
+      return sinkron.adapter.tulisMeta(sinkron.wid, { date:state.date, target:state.target, saved:state.saved, metaDiubah:md });
+    }).catch(function(){
+      sinkron.metaTerkirim = -1;
+      sinkron.galat = true;
+      setStatus('Gagal mengirim ke online. Akan dicoba lagi otomatis.');
+      setTimeout(dorongSemua, 15000);
+    });
+  }
+  function dorongSemua(){
+    if(!sinkron.adapter || !sinkron.user || !sinkron.wid) return;
+    [['baris','items'],['keluarga','family']].forEach(function(p){
+      var kind = p[0];
+      if(!sinkron.siap[kind]) return;
+      state[p[1]].forEach(function(x){
+        var key = kind + ':' + x.id;
+        if(sinkron.terkirim[key] === x.diubah) return;
+        sinkron.terkirim[key] = x.diubah;
+        var salinan = JSON.parse(JSON.stringify(x));
+        Promise.resolve().then(function(){
+          return sinkron.adapter.tulisBaris(sinkron.wid, kind, salinan);
+        }).then(function(){
+          if(sinkron.galat){ sinkron.galat = false; setStatus(statusTersambung()); }
+        }).catch(function(){
+          delete sinkron.terkirim[key];
+          sinkron.galat = true;
+          setStatus('Gagal mengirim ke online. Akan dicoba lagi otomatis.');
+          setTimeout(dorongSemua, 15000);
+        });
+      });
+    });
+    dorongMeta();
+  }
+
+  function cekSelesai(){
+    if(sinkron.siap.baris && sinkron.siap.keluarga && sinkron.siap.meta){
+      lsSet(LINKKEY, sinkron.wid);
+      sinkron.pertama = false;
+      if(!sinkron.galat) setStatus(statusTersambung());
+    }
+  }
+
+  function onKoleksi(kind, list){
+    var key = kind === 'baris' ? 'items' : 'family';
+    var bersih = kind === 'baris' ? bersihItem : bersihFam;
+    var kosong = kind === 'baris' ? itemKosong : famKosong;
+    var berubah = false;
+    if(!sinkron.siap[kind] && sinkron.pertama && list.length){
+      // Perangkat ini baru pertama tersambung: buang baris lokal yang masih kosong supaya tidak dobel
+      var ada = {};
+      list.forEach(function(r){ if(r && r.id) ada[r.id] = 1; });
+      var sisa = state[key].filter(function(x){ return ada[x.id] || !kosong(x); });
+      if(sisa.length !== state[key].length){ state[key] = sisa; berubah = true; }
+    }
+    if(gabung(key, list, bersih)) berubah = true;
+    list.forEach(function(r){ if(r && r.id) sinkron.terkirim[kind + ':' + r.id] = Number(r.diubah) || 0; });
+    sinkron.siap[kind] = true;
+    if(berubah){ simpanLokal(); segarkan(); }
+    dorongSemua();
+    cekSelesai();
+  }
+
+  function onMeta(data){
+    if(!data) return;
+    if(Array.isArray(data.anggota)){ sinkron.anggota = data.anggota; tampilSync(); }
+    var rm = Number(data.metaDiubah) || 0;
+    if(rm > (state.metaDiubah || 0)){
+      state.date = (typeof data.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date)) ? data.date : '';
+      state.target = uang(data.target);
+      state.saved = uang(data.saved);
+      state.metaDiubah = rm;
+      simpanLokal(); isiInput(false); renderCountdown(); refreshTotals();
+    }
+    sinkron.metaTerkirim = rm;
+    sinkron.siap.meta = true;
+    dorongMeta();
+    cekSelesai();
+  }
+
+  function sambung(w){
+    var terakhir = lsGet(LINKKEY);
+    if(terakhir && terakhir !== w.id){
+      if(confirm('Data di perangkat ini berasal dari ruang bersama yang lain.\n\nOK = ganti dengan data dari akun ini (data lama di perangkat ini dihapus).\nBatal = gabungkan saja.')){
+        state = freshState(); simpanLokal(); init();
+      }
+    }
+    sinkron.wid = w.id;
+    sinkron.anggota = w.anggota || [];
+    sinkron.pertama = terakhir !== w.id;
+    sinkron.perluSetup = false;
+    sinkron.siap = { baris:false, keluarga:false, meta:false };
+    sinkron.terkirim = {};
+    sinkron.metaTerkirim = -1;
+    sinkron.galat = false;
+    setStatus('Menyambungkan dan mengambil data bersama...');
+    tampilSync();
+    var galat = function(e){ setStatus('Gagal terhubung ke penyimpanan online. ' + pesanGalat(e)); };
+    sinkron.stop.push(sinkron.adapter.dengarkanMeta(w.id, onMeta, galat));
+    sinkron.stop.push(sinkron.adapter.dengarkan(w.id, 'baris', function(l){ onKoleksi('baris', l); }, galat));
+    sinkron.stop.push(sinkron.adapter.dengarkan(w.id, 'keluarga', function(l){ onKoleksi('keluarga', l); }, galat));
+  }
+
+  function mulaiBerbagi(){
+    var pasangan = $('partnerEmail').value.trim().toLowerCase();
+    var saya = emailSaya();
+    if(!saya){ setStatus('Akun Google belum terbaca. Coba keluar lalu masuk lagi.'); return; }
+    if(!emailValid(pasangan)){ alert('Isi email Google pasangan dengan benar, misalnya pasangan@gmail.com.'); return; }
+    var anggota = [saya];
+    if(pasangan !== saya) anggota.push(pasangan);
+    var tok = sinkron.tok;
+    $('btnShare').disabled = true;
+    setStatus('Membuat ruang bersama...');
+    Promise.resolve().then(function(){
+      return sinkron.adapter.buatWedding({
+        anggota: anggota, dibuat: now(),
+        date: state.date, target: state.target, saved: state.saved,
+        metaDiubah: state.metaDiubah || now()
+      });
+    }).then(function(id){
+      if(tok !== sinkron.tok) return;
+      lsSet(LINKKEY, id);
+      if(!state.metaDiubah) state.metaDiubah = now();
+      simpanLokal();
+      sambung({ id:id, anggota:anggota });
+    }).catch(function(e){
+      setStatus('Gagal membuat ruang bersama. ' + pesanGalat(e));
+    }).then(function(){ $('btnShare').disabled = false; });
+  }
+
+  function undang(){
+    var em = $('inviteEmail').value.trim().toLowerCase();
+    if(!emailValid(em)){ alert('Isi email dengan benar.'); return; }
+    if(sinkron.anggota.indexOf(em) >= 0){ toast('Email itu sudah terdaftar'); return; }
+    Promise.resolve().then(function(){
+      return sinkron.adapter.tambahAnggota(sinkron.wid, em);
+    }).then(function(){
+      $('inviteEmail').value = '';
+      toast('Email ditambahkan');
+    }).catch(function(e){ setStatus('Gagal menambah email. ' + pesanGalat(e)); });
+  }
+
+  function masukSinkron(){
+    if(!sinkron.adapter) return;
+    setStatus('Membuka jendela login Google...');
+    Promise.resolve().then(function(){ return sinkron.adapter.masuk(); }).catch(function(e){
+      var k = e && e.code ? e.code : '';
+      if(k === 'auth/popup-closed-by-user' || k === 'auth/cancelled-popup-request') setStatus('Login dibatalkan. Tekan "Masuk dengan Google" untuk mencoba lagi.');
+      else if(k === 'auth/popup-blocked') setStatus('Jendela login diblokir browser. Izinkan pop-up untuk situs ini lalu coba lagi.');
+      else if(k === 'auth/unauthorized-domain') setStatus('Domain situs ini belum didaftarkan di Firebase (Authorized domains).');
+      else setStatus('Gagal masuk. ' + k);
+    });
+  }
+  function keluarSinkron(){
+    if(!sinkron.adapter) return;
+    var hapusLokal = false;
+    if(sinkron.wid){
+      hapusLokal = confirm('Keluar dari akun Google.\n\nHapus juga data budgeting yang tersimpan di perangkat ini?\nOK = hapus dari perangkat ini (cocok untuk komputer bersama). Data online tetap aman dan muncul lagi saat kamu masuk.\nBatal = tetap simpan di perangkat ini.');
+    }
+    Promise.resolve().then(function(){ return sinkron.adapter.keluar(); }).then(function(){
+      if(hapusLokal){ state = freshState(); lsDel(LINKKEY); simpanLokal(); init(); }
+    }).catch(function(){ setStatus('Gagal keluar. Coba lagi.'); });
+  }
+
+  window.siapkanSinkron = function(adapter){
+    sinkron.adapter = adapter;
+    setStatus('Belum masuk. Tekan "Masuk dengan Google" untuk menyambungkan perangkat ini.');
+    tampilSync();
+    adapter.pantauLogin(function(user){
+      stopSemua();
+      var tok = ++sinkron.tok;
+      sinkron.user = user || null;
+      sinkron.wid = null; sinkron.anggota = []; sinkron.perluSetup = false;
+      sinkron.siap = { baris:false, keluarga:false, meta:false };
+      sinkron.terkirim = {}; sinkron.metaTerkirim = -1; sinkron.galat = false;
+      if(!user){
+        setStatus('Belum masuk. Tekan "Masuk dengan Google" untuk menyambungkan perangkat ini.');
+        tampilSync();
+        return;
+      }
+      tampilSync();
+      setStatus('Masuk sebagai ' + (user.email || 'akun Google') + '. Mencari data bersama...');
+      Promise.resolve().then(function(){ return adapter.cariWedding(emailSaya()); }).then(function(w){
+        if(tok !== sinkron.tok) return;
+        if(w){ sambung(w); }
+        else {
+          sinkron.perluSetup = true;
+          setStatus('Masuk sebagai ' + emailSaya() + '. Belum ada data bersama. Isi email Google pasangan untuk mulai berbagi.');
+          tampilSync();
+        }
+      }).catch(function(e){
+        if(tok !== sinkron.tok) return;
+        setStatus('Gagal terhubung ke penyimpanan online. ' + pesanGalat(e));
+      });
+    });
+  };
+
+  $('btnLogin').addEventListener('click', masukSinkron);
+  $('btnLogout').addEventListener('click', keluarSinkron);
+  $('btnShare').addEventListener('click', mulaiBerbagi);
+  $('btnInvite').addEventListener('click', undang);
+  sesudahSimpan = function(){
+    if(!sinkron.adapter) return;
+    clearTimeout(sinkron.timer);
+    sinkron.timer = setTimeout(dorongSemua, 600);
+  };
+
+  /* ---------- Mulai ---------- */
   function init(){
     $('addCat').innerHTML = CATS.map(function(c){ return '<option>'+esc(c)+'</option>'; }).join('');
-    $('wDate').value = state.date || '';
-    $('target').value = state.target ? fmt(state.target) : '';
-    $('saved').value = state.saved ? fmt(state.saved) : '';
+    isiInput(true);
     renderCountdown(); renderMain(); renderFam();
   }
 
   load(); init();
+  setTimeout(function(){
+    if(!sinkron.adapter){
+      setStatus('Sinkron online belum tersedia. Periksa koneksi internet lalu muat ulang halaman. Aplikasi tetap bisa dipakai dan data tersimpan di perangkat ini.');
+    }
+  }, 10000);
 })();
+</script>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+  import { getFirestore, collection, doc, setDoc, updateDoc, arrayUnion, getDocs, query, where, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+  var firebaseConfig = {
+    apiKey: "AIzaSyBBN-W0IS478dt3rMYqTNhZK2wqVlphQyQ",
+    authDomain: "pengingat-a1b2c.firebaseapp.com",
+    projectId: "pengingat-a1b2c",
+    storageBucket: "pengingat-a1b2c.firebasestorage.app",
+    messagingSenderId: "400054651364",
+    appId: "1:400054651364:web:44b64b82badc979ba49ff1"
+  };
+
+  try {
+    var app = initializeApp(firebaseConfig);
+    var auth = getAuth(app);
+    var db = getFirestore(app);
+    window.siapkanSinkron({
+      masuk: function () { return signInWithPopup(auth, new GoogleAuthProvider()); },
+      keluar: function () { return signOut(auth); },
+      pantauLogin: function (cb) { return onAuthStateChanged(auth, cb); },
+      cariWedding: function (email) {
+        return getDocs(query(collection(db, "weddings"), where("anggota", "array-contains", email))).then(function (snap) {
+          if (snap.empty) return null;
+          var daftar = snap.docs.map(function (d) {
+            var x = d.data();
+            return { id: d.id, anggota: Array.isArray(x.anggota) ? x.anggota : [], dibuat: x.dibuat || 0 };
+          });
+          daftar.sort(function (a, b) { return a.dibuat - b.dibuat; });
+          return daftar[0];
+        });
+      },
+      buatWedding: function (data) {
+        var ref = doc(collection(db, "weddings"));
+        return setDoc(ref, data).then(function () { return ref.id; });
+      },
+      tulisMeta: function (wid, data) {
+        return setDoc(doc(db, "weddings", wid), data, { merge: true });
+      },
+      tulisBaris: function (wid, jenis, item) {
+        return setDoc(doc(db, "weddings", wid, jenis, item.id), item);
+      },
+      dengarkanMeta: function (wid, onData, onError) {
+        return onSnapshot(doc(db, "weddings", wid), function (snap) {
+          onData(snap.exists() ? snap.data() : null);
+        }, onError);
+      },
+      dengarkan: function (wid, jenis, onData, onError) {
+        return onSnapshot(collection(db, "weddings", wid, jenis), function (snap) {
+          onData(snap.docs.map(function (d) { return d.data(); }));
+        }, onError);
+      },
+      tambahAnggota: function (wid, email) {
+        return updateDoc(doc(db, "weddings", wid), { anggota: arrayUnion(email) });
+      }
+    });
+  } catch (e) {
+    var el = document.getElementById("syncStatus");
+    if (el) el.textContent = "Sinkron online gagal dimulai. Aplikasi tetap bisa dipakai dan data tersimpan di perangkat ini.";
+  }
 </script>
 </body>
 </html>
